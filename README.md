@@ -121,6 +121,8 @@ High-intent prospects frequently trigger a live-chat or AI-bot handoff, ask tech
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 ### Stage 1: Ingestion & Configuration Normalization
 - **`HubSpot Chat Webhook` (`POST /webhook/hubspot-chat-handoff`)**: Accepts incoming HubSpot App webhook batches (`conversation.newMessage`, `conversation.propertyChange`) and immediately acknowledges with `200 OK` via `Respond 200 OK to Webhook` to prevent HubSpot webhook retry storms.
 - **`Abandoned Thread Sweeper (5m)`**: Scheduled trigger running every 5 minutes to catch conversations abandoned mid-bot flow where no explicit escalation event fired.
