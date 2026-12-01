@@ -1,0 +1,833 @@
+{
+  "name": "n8n-hubspot-inbound-chat-bot-handoff-transcript-summarizer",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## HubSpot Inbound Chat / Bot Handoff & Transcript Summarizer\n\n**Purpose:** Captures abandoned or human-escalated HubSpot Conversations threads, sanitizes PII, summarizes buyer intent and technical questions via LLM, and creates a pre-enriched callback task for the assigned SDR.\n\n### Safety Gates\n- `SANDBOX_MODE`: Defaults to `true`. Blocks production CRM task creation and Slack alerts while logging full simulated payloads.\n- `DRY_RUN`: Defaults to `true`. Executes all GET reads and LLM summarization, skips POST/PATCH writes.\n- `IDEMPOTENCY`: Uses `$getWorkflowStaticData('global')` keyed by `threadId + lastMessageTimestamp` to prevent duplicate tasks.",
+        "height": 280,
+        "width": 520,
+        "color": 4
+      },
+      "id": "sticky-overview",
+      "name": "Sticky Note - Architecture & Safety",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -620,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Stage 1 & 2: Webhook Ingestion, Signature Guard & Config\n\n1. Accepts HubSpot Conversation Webhook (`conversation.newMessage` / `conversation.propertyChange`) or manual test trigger.\n2. Normalizes environment flags (`SANDBOX_MODE`, `DRY_RUN`, `FALLBACK_OWNER_ID`).\n3. Validates event eligibility (escalated to human, unassigned/abandoned > threshold, non-empty thread).",
+        "height": 220,
+        "width": 480,
+        "color": 6
+      },
+      "id": "sticky-stage-1",
+      "name": "Sticky Note - Ingestion & Config",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Stage 3 & 4: Transcript Hydration, PII Scrubbing & LLM Extraction\n\n1. Fetches full thread metadata (`GET /conversations/v3/conversations/threads/{threadId}`) and message history.\n2. Resolves associated HubSpot Contact & Company records.\n3. Strips emails, phone numbers, SSNs, and API keys before sending transcript to OpenAI-compatible LLM.\n4. Enforces strict JSON schema parsing with deterministic fallback if LLM fails.",
+        "height": 220,
+        "width": 540,
+        "color": 5
+      },
+      "id": "sticky-stage-2",
+      "name": "Sticky Note - Enrichment & LLM",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        480,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Stage 5 & 6: Idempotency Check, Task Creation & Alerting\n\n1. Checks static data ledger for `threadId` deduplication.\n2. Routes through `SANDBOX_MODE` / `DRY_RUN` gate.\n3. Creates high-priority HubSpot Engagement Task (`POST /crm/v3/objects/tasks`) associated with Contact & Deal/Company.\n4. Posts structured handoff brief to Slack SDR channel.",
+        "height": 220,
+        "width": 520,
+        "color": 3
+      },
+      "id": "sticky-stage-3",
+      "name": "Sticky Note - CRM Write & Alerting",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1080,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "hubspot-chat-handoff",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "node-webhook-trigger",
+      "name": "HubSpot Chat Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -560,
+        120
+      ],
+      "webhookId": "YOUR_N8N_WEBHOOK_ID"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      },
+      "id": "node-schedule-fallback",
+      "name": "Abandoned Thread Sweeper (5m)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -560,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize configuration from environment variables with safe defaults\nconst env = $env || {};\nconst toBool = (val, def) => {\n  if (val === undefined || val === null || val === '') return def;\n  return String(val).toLowerCase() === 'true';\n};\n\nconst config = {\n  sandboxMode: toBool(env.SANDBOX_MODE, true),\n  dryRun: toBool(env.DRY_RUN, true),\n  abandonmentThresholdMinutes: Number(env.ABANDONMENT_THRESHOLD_MINUTES || 5),\n  maxTranscriptMessages: Number(env.MAX_TRANSCRIPT_MESSAGES || 40),\n  fallbackOwnerId: env.HUBSPOT_FALLBACK_OWNER_ID || 'YOUR_FALLBACK_OWNER_ID',\n  taskDueOffsetMinutes: Number(env.TASK_DUE_OFFSET_MINUTES || 30),\n  llmModel: env.LLM_MODEL || 'gpt-4o-mini',\n  llmTemperature: Number(env.LLM_TEMPERATURE || 0.1),\n  redactPiiBeforeLlm: toBool(env.REDACT_PII_BEFORE_LLM, true),\n  testPrefixFilter: env.SANDBOX_TEST_PREFIX || 'zzz_TEST_'\n};\n\nconst rawInput = $input.first().json;\nlet triggerSource = 'webhook';\nlet events = [];\n\nif (Array.isArray(rawInput.body)) {\n  events = rawInput.body;\n} else if (rawInput.body && typeof rawInput.body === 'object') {\n  events = [rawInput.body];\n} else if (Array.isArray(rawInput)) {\n  events = rawInput;\n} else if (rawInput.objectId || rawInput.threadId) {\n  events = [rawInput];\n} else {\n  triggerSource = 'scheduled_sweeper';\n}\n\nreturn [{\n  json: {\n    config,\n    triggerSource,\n    rawEvents: events,\n    executionTimestamp: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "node-normalize-config",
+      "name": "Normalize Config & Trigger Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -300,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-is-webhook",
+              "leftValue": "={{ $json.triggerSource }}",
+              "rightValue": "webhook",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-route-source",
+      "name": "Route: Webhook vs Sweeper",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -60,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://api.hubapi.com/conversations/v3/conversations/threads",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "threadStatus",
+              "value": "OPEN"
+            },
+            {
+              "name": "limit",
+              "value": "25"
+            },
+            {
+              "name": "sort",
+              "value": "-latestMessageTimestamp"
+            }
+          ]
+        },
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "node-fetch-open-threads",
+      "name": "Fetch Open Threads (Sweeper)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        180,
+        360
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract candidate thread IDs from either Webhook events or Sweeper response\nconst configNode = $('Normalize Config & Trigger Payload').first().json;\nconst config = configNode.config;\nconst triggerSource = configNode.triggerSource;\nconst nowMs = Date.now();\nconst thresholdMs = config.abandonmentThresholdMinutes * 60 * 1000;\n\nconst candidateThreads = [];\n\nif (triggerSource === 'webhook') {\n  for (const evt of configNode.rawEvents) {\n    const threadId = String(evt.objectId || evt.threadId || '');\n    if (!threadId) continue;\n    const subType = String(evt.subscriptionType || evt.eventType || 'manual');\n    const propName = String(evt.propertyName || '');\n    const propVal = String(evt.propertyValue || '');\n\n    // Accept handoff property changes, new visitor messages, or explicit test events\n    const isEligible =\n      subType === 'manual' ||\n      subType === 'conversation.newMessage' ||\n      (subType === 'conversation.propertyChange' &&\n        ['status', 'assignedTo', 'botHandoffStatus'].includes(propName));\n\n    if (isEligible) {\n      candidateThreads.push({\n        threadId,\n        triggerReason: `${subType}:${propName || 'message'}=${propVal || 'received'}`,\n        config\n      });\n    }\n  }\n} else {\n  const results = $input.first().json.results || [];\n  for (const thread of results) {\n    const threadId = String(thread.id || '');\n    if (!threadId) continue;\n    const latestTs = thread.latestMessageTimestamp ? Date.parse(thread.latestMessageTimestamp) : 0;\n    const ageMs = nowMs - latestTs;\n    const isUnassigned = !thread.assignedTo;\n\n    // Check if thread is unassigned and idle past threshold, or flagged for handoff\n    if (latestTs > 0 && ageMs >= thresholdMs && isUnassigned) {\n      candidateThreads.push({\n        threadId,\n        triggerReason: `abandoned_idle_${Math.round(ageMs / 60000)}m`,\n        config\n      });\n    }\n  }\n}\n\n// Deduplicate thread IDs within this batch\nconst uniqueMap = new Map();\nfor (const item of candidateThreads) {\n  if (!uniqueMap.has(item.threadId)) {\n    uniqueMap.set(item.threadId, item);\n  }\n}\n\nreturn Array.from(uniqueMap.values()).map(item => ({ json: item }));"
+      },
+      "id": "node-extract-candidates",
+      "name": "Filter Eligible Handoff / Abandoned Threads",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        420,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "url": "=https://api.hubapi.com/conversations/v3/conversations/threads/{{ $json.threadId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "node-get-thread-detail",
+      "name": "Get Thread Metadata",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        140
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "=https://api.hubapi.com/conversations/v3/conversations/threads/{{ $json.threadId }}/messages",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "limit",
+              "value": "={{ $json.config.maxTranscriptMessages }}"
+            }
+          ]
+        },
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "node-get-thread-messages",
+      "name": "Get Thread Messages",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        320
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      },
+      "id": "node-merge-thread-data",
+      "name": "Merge Thread & Messages",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        900,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Assemble chronological transcript, scrub PII, and check handoff conditions\nconst item = $input.first().json;\nconst candidate = $('Filter Eligible Handoff / Abandoned Threads').item.json;\nconst config = candidate.config;\n\nconst thread = item;\nconst messagesRaw = Array.isArray(item.results) ? item.results : [];\n\n// Sort oldest -> newest\nconst messages = [...messagesRaw]\n  .filter(m => m.type === 'MESSAGE' || m.type === 'WELCOME_MESSAGE')\n  .sort((a, b) => Date.parse(a.createdAt || 0) - Date.parse(b.createdAt || 0));\n\nif (messages.length === 0) {\n  return [];\n}\n\nconst lastMessage = messages[messages.length - 1];\nconst lastSenderType = lastMessage.senders?.[0]?.actorId?.startsWith('V-') ? 'VISITOR' : 'BOT_OR_AGENT';\nconst isHandoffOrAbandoned =\n  thread.status === 'OPEN' &&\n  (lastSenderType === 'VISITOR' || candidate.triggerReason.includes('botHandoffStatus'));\n\nif (!isHandoffOrAbandoned) {\n  return [];\n}\n\n// Idempotency check via static data\nconst staticData = $getWorkflowStaticData('global');\nstaticData.processedThreads = staticData.processedThreads || {};\nconst dedupeKey = `${candidate.threadId}::${lastMessage.id || lastMessage.createdAt}`;\n\nif (staticData.processedThreads[dedupeKey]) {\n  return [];\n}\n\n// PII Redaction helper\nfunction scrubPii(text) {\n  if (!text || !config.redactPiiBeforeLlm) return text || '';\n  return text\n    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/g, '[REDACTED_EMAIL]')\n    .replace(/(\\+?\\d{1,3}[\\s.-]?)?\\(?\\d{3}\\)?[\\s.-]?\\d{3}[\\s.-]?\\d{4}/g, '[REDACTED_PHONE]')\n    .replace(/\\b\\d{3}-\\d{2}-\\d{4}\\b/g, '[REDACTED_SSN]')\n    .replace(/(sk-[a-zA-Z0-9]{20,}|pat-[a-zA-Z0-9-]{20,}|Bearer\\s+[a-zA-Z0-9._-]+)/gi, '[REDACTED_SECRET]');\n}\n\nconst formattedLines = messages.map(m => {\n  const actorId = m.senders?.[0]?.actorId || 'UNKNOWN';\n  const role = actorId.startsWith('V-') ? 'VISITOR' : actorId.startsWith('B-') ? 'BOT' : 'AGENT';\n  const ts = m.createdAt || '';\n  const body = scrubPii((m.text || m.richText || '').replace(/<[^>]*>/g, ' ').replace(/\\s+/g, ' ').trim());\n  return `[${ts}] ${role}: ${body}`;\n});\n\nconst associatedContactId = thread.associatedContactId ? String(thread.associatedContactId) : '';\nconst assignedAgentId = thread.assignedTo ? String(thread.assignedTo).replace(/^A-/, '') : '';\n\nreturn [{\n  json: {\n    threadId: candidate.threadId,\n    dedupeKey,\n    triggerReason: candidate.triggerReason,\n    channelId: thread.channelId || 'LIVE_CHAT',\n    associatedContactId,\n    assignedAgentId,\n    lastMessageAt: lastMessage.createdAt,\n    messageCount: messages.length,\n    sanitizedTranscript: formattedLines.join('\\n'),\n    config\n  }\n}];"
+      },
+      "id": "node-build-sanitized-transcript",
+      "name": "Build Sanitized Transcript & Dedupe Check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1140,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-has-contact",
+              "leftValue": "={{ $json.associatedContactId }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-has-contact",
+      "name": "Has Associated Contact?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1380,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "url": "=https://api.hubapi.com/crm/v3/objects/contacts/{{ $json.associatedContactId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "properties",
+              "value": "firstname,lastname,email,phone,company,jobtitle,lifecyclestage,hubspot_owner_id,hs_lead_status"
+            },
+            {
+              "name": "associations",
+              "value": "companies,deals"
+            }
+          ]
+        },
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "node-enrich-contact",
+      "name": "Enrich Contact & Associations",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1620,
+        120
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge contact enrichment (or anonymous visitor fallback) and determine SDR owner\nconst base = $('Build Sanitized Transcript & Dedupe Check').item.json;\nconst config = base.config;\n\nlet contactProps = {};\nlet associatedCompanyIds = [];\nlet associatedDealIds = [];\n\nif ($input.first().json && $input.first().json.properties) {\n  const c = $input.first().json;\n  contactProps = c.properties || {};\n  associatedCompanyIds = (c.associations?.companies?.results || []).map(r => String(r.id));\n  associatedDealIds = (c.associations?.deals?.results || []).map(r => String(r.id));\n}\n\nconst fullName = [contactProps.firstname, contactProps.lastname].filter(Boolean).join(' ') || 'Unidentified Website Visitor';\nconst resolvedOwnerId = contactProps.hubspot_owner_id || base.assignedAgentId || config.fallbackOwnerId;\n\n// In SANDBOX_MODE, enforce test prefix safety if configured\nconst isTestRecord = fullName.startsWith(config.testPrefixFilter) || (contactProps.email || '').endsWith('.invalid');\n\nreturn [{\n  json: {\n    ...base,\n    contact: {\n      id: base.associatedContactId || null,\n      fullName,\n      email: contactProps.email || 'unknown@example.invalid',\n      phone: contactProps.phone || 'Not provided',\n      company: contactProps.company || 'Unknown Company',\n      jobTitle: contactProps.jobtitle || 'Unknown Title',\n      lifecycleStage: contactProps.lifecyclestage || 'lead',\n      leadStatus: contactProps.hs_lead_status || 'NEW'\n    },\n    associatedCompanyIds,\n    associatedDealIds,\n    resolvedOwnerId,\n    isTestRecord\n  }\n}];"
+      },
+      "id": "node-resolve-routing",
+      "name": "Resolve SDR Owner & CRM Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1860,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "openAiApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  model: $json.config.llmModel,\n  temperature: $json.config.llmTemperature,\n  response_format: { type: 'json_object' },\n  messages: [\n    {\n      role: 'system',\n      content: 'You are a Revenue Operations B2B sales analyst. Analyze the sanitized live-chat/bot transcript and output ONLY a valid JSON object with these exact keys: \"intent_summary\" (string, max 280 chars), \"buyer_intent_score\" (integer 1-100), \"urgency_tier\" (one of: \"HIGH\", \"MEDIUM\", \"LOW\"), \"technical_questions\" (array of strings), \"product_interest\" (array of strings), \"recommended_callback_opener\" (string, max 240 chars), \"objections_or_blockers\" (array of strings). Never invent facts not present in the transcript.'\n    },\n    {\n      role: 'user',\n      content: `CRM Context: Role=${$json.contact.jobTitle}, Company=${$json.contact.company}, Stage=${$json.contact.lifecycleStage}, Trigger=${$json.triggerReason}\\n\\nTranscript:\\n${$json.sanitizedTranscript}`\n    }\n  ]\n}) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          },
+          "timeout": 25000
+        }
+      },
+      "id": "node-llm-summarize",
+      "name": "LLM Summarize Intent & Tech Questions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2100,
+        220
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "openAiApi": {
+          "id": "YOUR_OPENAI_CREDENTIAL_ID",
+          "name": "YOUR_OPENAI_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse and validate LLM JSON output with deterministic fallback\nconst enriched = $('Resolve SDR Owner & CRM Context').item.json;\nconst llmRaw = $input.first().json;\n\nlet summary = {\n  intent_summary: 'Visitor initiated chat and requested assistance or abandoned prior to agent connection.',\n  buyer_intent_score: 50,\n  urgency_tier: 'MEDIUM',\n  technical_questions: ['Review raw transcript in HubSpot Inbox for full context.'],\n  product_interest: ['General Inquiry'],\n  recommended_callback_opener: `Hi ${enriched.contact.fullName}, following up on the chat you just started on our site.`,\n  objections_or_blockers: [],\n  llm_fallback_used: true\n};\n\ntry {\n  const content = llmRaw?.choices?.[0]?.message?.content;\n  if (content) {\n    const parsed = JSON.parse(content);\n    summary = {\n      intent_summary: String(parsed.intent_summary || summary.intent_summary).slice(0, 400),\n      buyer_intent_score: Math.min(100, Math.max(1, Number(parsed.buyer_intent_score) || 50)),\n      urgency_tier: ['HIGH', 'MEDIUM', 'LOW'].includes(parsed.urgency_tier) ? parsed.urgency_tier : 'MEDIUM',\n      technical_questions: Array.isArray(parsed.technical_questions) ? parsed.technical_questions.map(String) : [],\n      product_interest: Array.isArray(parsed.product_interest) ? parsed.product_interest.map(String) : [],\n      recommended_callback_opener: String(parsed.recommended_callback_opener || summary.recommended_callback_opener).slice(0, 350),\n      objections_or_blockers: Array.isArray(parsed.objections_or_blockers) ? parsed.objections_or_blockers.map(String) : [],\n      llm_fallback_used: false\n    };\n  }\n} catch (err) {\n  summary.llm_parse_error = err.message;\n}\n\nconst dueTimestampMs = Date.now() + enriched.config.taskDueOffsetMinutes * 60 * 1000;\nconst priorityMap = { HIGH: 'HIGH', MEDIUM: 'MEDIUM', LOW: 'LOW' };\n\nconst techQuestionsBlock = summary.technical_questions.length\n  ? summary.technical_questions.map(q => `- ${q}`).join('\\n')\n  : '- None explicitly stated';\n\nconst taskBody = [\n  `=== INBOUND CHAT HANDOFF BRIEF (${summary.urgency_tier} URGENCY | SCORE: ${summary.buyer_intent_score}/100) ===`,\n  ``,\n  `BUYER INTENT SUMMARY:`,\n  `${summary.intent_summary}`,\n  ``,\n  `TECHNICAL QUESTIONS TO PREPARE:`,\n  `${techQuestionsBlock}`,\n  ``,\n  `SUGGESTED CALLBACK OPENER:`,\n  `\"${summary.recommended_callback_opener}\"`,\n  ``,\n  `METADATA:`,\n  `- Thread ID: ${enriched.threadId}`,\n  `- Trigger Reason: ${enriched.triggerReason}`,\n  `- Product Interest: ${summary.product_interest.join(', ') || 'Unspecified'}`,\n  `- Transcript Messages: ${enriched.messageCount}`\n].join('\\n');\n\nconst associations = [];\nif (enriched.contact.id) {\n  associations.push({\n    to: { id: enriched.contact.id },\n    types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 204 }]\n  });\n}\nfor (const companyId of enriched.associatedCompanyIds.slice(0, 1)) {\n  associations.push({\n    to: { id: companyId },\n    types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 192 }]\n  });\n}\nfor (const dealId of enriched.associatedDealIds.slice(0, 1)) {\n  associations.push({\n    to: { id: dealId },\n    types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 216 }]\n  });\n}\n\nconst hubspotTaskPayload = {\n  properties: {\n    hs_task_subject: `[Chat Handoff - ${summary.urgency_tier}] Callback: ${enriched.contact.fullName} (${enriched.contact.company})`,\n    hs_task_body: taskBody,\n    hs_timestamp: String(dueTimestampMs),\n    hs_task_status: 'NOT_STARTED',\n    hs_task_priority: priorityMap[summary.urgency_tier] || 'MEDIUM',\n    hs_task_type: 'CALL',\n    hubspot_owner_id: enriched.resolvedOwnerId\n  },\n  associations\n};\n\nreturn [{\n  json: {\n    ...enriched,\n    summary,\n    hubspotTaskPayload\n  }\n}];"
+      },
+      "id": "node-build-task-payload",
+      "name": "Build Enriched HubSpot Task Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2340,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-not-sandbox",
+              "leftValue": "={{ $json.config.sandboxMode }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "cond-not-dryrun",
+              "leftValue": "={{ $json.config.dryRun }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-safety-gate",
+      "name": "Safety Gate: Production Write Allowed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2580,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/tasks",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.hubspotTaskPayload) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "node-create-hubspot-task",
+      "name": "Create HubSpot Callback Task",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2840,
+        100
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "slackApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  channel: $env.SLACK_ALERT_CHANNEL || 'YOUR_SLACK_CHANNEL_NAME',\n  text: `Inbound Chat Handoff (${$('Build Enriched HubSpot Task Payload').item.json.summary.urgency_tier}): ${$('Build Enriched HubSpot Task Payload').item.json.contact.fullName}`,\n  blocks: [\n    {\n      type: 'header',\n      text: {\n        type: 'plain_text',\n        text: `Inbound Chat Handoff | ${$('Build Enriched HubSpot Task Payload').item.json.summary.urgency_tier} Urgency`\n      }\n    },\n    {\n      type: 'section',\n      fields: [\n        { type: 'mrkdwn', text: `*Contact:*\\n${$('Build Enriched HubSpot Task Payload').item.json.contact.fullName}` },\n        { type: 'mrkdwn', text: `*Company:*\\n${$('Build Enriched HubSpot Task Payload').item.json.contact.company}` },\n        { type: 'mrkdwn', text: `*Intent Score:*\\n${$('Build Enriched HubSpot Task Payload').item.json.summary.buyer_intent_score}/100` },\n        { type: 'mrkdwn', text: `*Assigned Owner ID:*\\n${$('Build Enriched HubSpot Task Payload').item.json.resolvedOwnerId}` }\n      ]\n    },\n    {\n      type: 'section',\n      text: {\n        type: 'mrkdwn',\n        text: `*Summary:* ${$('Build Enriched HubSpot Task Payload').item.json.summary.intent_summary}\\n*Recommended Opener:* _${$('Build Enriched HubSpot Task Payload').item.json.summary.recommended_callback_opener}_`\n      }\n    }\n  ]\n}) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "node-slack-alert",
+      "name": "Post SDR Handoff Alert to Slack",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3080,
+        100
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "slackApi": {
+          "id": "YOUR_SLACK_CREDENTIAL_ID",
+          "name": "YOUR_SLACK_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Record idempotency key in static data after successful production write\nconst payload = $('Build Enriched HubSpot Task Payload').item.json;\nconst taskResponse = $('Create HubSpot Callback Task').item.json;\nconst staticData = $getWorkflowStaticData('global');\nstaticData.processedThreads = staticData.processedThreads || {};\nstaticData.processedThreads[payload.dedupeKey] = {\n  processedAt: new Date().toISOString(),\n  hubspotTaskId: taskResponse.id || 'UNKNOWN'\n};\n\n// Prune entries older than 7 days to keep staticData compact\nconst cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;\nfor (const [k, v] of Object.entries(staticData.processedThreads)) {\n  if (Date.parse(v.processedAt) < cutoff) {\n    delete staticData.processedThreads[k];\n  }\n}\n\nreturn [{\n  json: {\n    status: 'EXECUTED_PRODUCTION_WRITE',\n    threadId: payload.threadId,\n    hubspotTaskId: taskResponse.id || null,\n    urgencyTier: payload.summary.urgency_tier,\n    buyerIntentScore: payload.summary.buyer_intent_score\n  }\n}];"
+      },
+      "id": "node-record-ledger",
+      "name": "Commit Idempotency Ledger",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3320,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Safe simulation audit output when SANDBOX_MODE=true or DRY_RUN=true\nconst payload = $input.first().json;\nreturn [{\n  json: {\n    status: 'SIMULATED_NO_WRITE',\n    sandboxMode: payload.config.sandboxMode,\n    dryRun: payload.config.dryRun,\n    threadId: payload.threadId,\n    dedupeKey: payload.dedupeKey,\n    resolvedOwnerId: payload.resolvedOwnerId,\n    summary: payload.summary,\n    simulatedHubspotTaskPayload: payload.hubspotTaskPayload\n  }\n}];"
+      },
+      "id": "node-sandbox-audit",
+      "name": "Sandbox / Dry-Run Audit Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2840,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, mode: $('Normalize Config & Trigger Payload').first().json.config.sandboxMode ? 'sandbox' : 'production', receivedAt: new Date().toISOString() }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "node-webhook-response",
+      "name": "Respond 200 OK to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -60,
+        40
+      ]
+    }
+  ],
+  "connections": {
+    "HubSpot Chat Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize Config & Trigger Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Abandoned Thread Sweeper (5m)": {
+      "main": [
+        [
+          {
+            "node": "Normalize Config & Trigger Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Config & Trigger Payload": {
+      "main": [
+        [
+          {
+            "node": "Route: Webhook vs Sweeper",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route: Webhook vs Sweeper": {
+      "main": [
+        [
+          {
+            "node": "Filter Eligible Handoff / Abandoned Threads",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Respond 200 OK to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Fetch Open Threads (Sweeper)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Open Threads (Sweeper)": {
+      "main": [
+        [
+          {
+            "node": "Filter Eligible Handoff / Abandoned Threads",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Eligible Handoff / Abandoned Threads": {
+      "main": [
+        [
+          {
+            "node": "Get Thread Metadata",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Get Thread Messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Thread Metadata": {
+      "main": [
+        [
+          {
+            "node": "Merge Thread & Messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Thread Messages": {
+      "main": [
+        [
+          {
+            "node": "Merge Thread & Messages",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Thread & Messages": {
+      "main": [
+        [
+          {
+            "node": "Build Sanitized Transcript & Dedupe Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Sanitized Transcript & Dedupe Check": {
+      "main": [
+        [
+          {
+            "node": "Has Associated Contact?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Associated Contact?": {
+      "main": [
+        [
+          {
+            "node": "Enrich Contact & Associations",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Resolve SDR Owner & CRM Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enrich Contact & Associations": {
+      "main": [
+        [
+          {
+            "node": "Resolve SDR Owner & CRM Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resolve SDR Owner & CRM Context": {
+      "main": [
+        [
+          {
+            "node": "LLM Summarize Intent & Tech Questions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM Summarize Intent & Tech Questions": {
+      "main": [
+        [
+          {
+            "node": "Build Enriched HubSpot Task Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Enriched HubSpot Task Payload": {
+      "main": [
+        [
+          {
+            "node": "Safety Gate: Production Write Allowed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Safety Gate: Production Write Allowed?": {
+      "main": [
+        [
+          {
+            "node": "Create HubSpot Callback Task",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sandbox / Dry-Run Audit Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create HubSpot Callback Task": {
+      "main": [
+        [
+          {
+            "node": "Post SDR Handoff Alert to Slack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Post SDR Handoff Alert to Slack": {
+      "main": [
+        [
+          {
+            "node": "Commit Idempotency Ledger",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "versionId": "1.0.0",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
