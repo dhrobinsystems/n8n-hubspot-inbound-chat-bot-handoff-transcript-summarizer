@@ -1,0 +1,35 @@
+{
+  "properties": {
+    "hs_task_subject": "[Chat Handoff - HIGH] Callback: zzz_TEST_Jordan_Mercer (Acme Synthetic Corp)",
+    "hs_task_body": "=== INBOUND CHAT HANDOFF BRIEF (HIGH URGENCY | SCORE: 91/100) ===\n\nBUYER INTENT SUMMARY:\nProspect migrating 120 sales reps to HubSpot Enterprise wants real-time bi-directional PostgreSQL sync and escalated for solutions engineering review.\n\nTECHNICAL QUESTIONS TO PREPARE:\n- Does the platform support Change Data Capture (CDC) webhooks for HubSpot Enterprise custom objects?\n- What are the API burst rate limits for bi-directional PostgreSQL synchronization?\n\nSUGGESTED CALLBACK OPENER:\n\"Hi zzz_TEST_Jordan_Mercer, I saw you reached out on chat while scoping real-time PostgreSQL sync and custom object CDC webhooks for your 120-rep HubSpot Enterprise rollout.\"\n\nMETADATA:\n- Thread ID: 900000001\n- Trigger Reason: conversation.propertyChange:botHandoffStatus=ESCALATED\n- Product Interest: HubSpot Enterprise Sync, PostgreSQL Bi-Directional Connector, Custom Object Webhooks\n- Transcript Messages: 4",
+    "hs_timestamp": "1796135465000",
+    "hs_task_status": "NOT_STARTED",
+    "hs_task_priority": "HIGH",
+    "hs_task_type": "CALL",
+    "hubspot_owner_id": "YOUR_FALLBACK_OWNER_ID"
+  },
+  "associations": [
+    {
+      "to": {
+        "id": "800000001"
+      },
+      "types": [
+        {
+          "associationCategory": "HUBSPOT_DEFINED",
+          "associationTypeId": 204
+        }
+      ]
+    },
+    {
+      "to": {
+        "id": "700000001"
+      },
+      "types": [
+        {
+          "associationCategory": "HUBSPOT_DEFINED",
+          "associationTypeId": 192
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+[2026-12-01T14:00:02.000Z] BOT: Welcome! What are you looking to build or automate today?
+[2026-12-01T14:00:28.000Z] VISITOR: We are migrating 120 sales reps onto HubSpot Enterprise and need real-time bi-directional sync with our PostgreSQL warehouse.
+[2026-12-01T14:00:31.000Z] BOT: Got it. Would you like to connect with a solutions engineer?
+[2026-12-01T14:01:05.000Z] VISITOR: Yes, connect me. Specifically I need to know if you support custom object CDC webhooks and what your burst rate limits are. My direct email is [REDACTED_EMAIL] and cell is [REDACTED_PHONE] if we get disconnected.

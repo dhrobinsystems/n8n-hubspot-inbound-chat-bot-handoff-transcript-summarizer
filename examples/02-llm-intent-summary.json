@@ -1,0 +1,16 @@
+{
+  "intent_summary": "Prospect migrating 120 sales reps to HubSpot Enterprise wants real-time bi-directional PostgreSQL sync and escalated for solutions engineering review.",
+  "buyer_intent_score": 91,
+  "urgency_tier": "HIGH",
+  "technical_questions": [
+    "Does the platform support Change Data Capture (CDC) webhooks for HubSpot Enterprise custom objects?",
+    "What are the API burst rate limits for bi-directional PostgreSQL synchronization?"
+  ],
+  "product_interest": [
+    "HubSpot Enterprise Sync",
+    "PostgreSQL Bi-Directional Connector",
+    "Custom Object Webhooks"
+  ],
+  "recommended_callback_opener": "Hi zzz_TEST_Jordan_Mercer, I saw you reached out on chat while scoping real-time PostgreSQL sync and custom object CDC webhooks for your 120-rep HubSpot Enterprise rollout.",
+  "objections_or_blockers": []
+}
